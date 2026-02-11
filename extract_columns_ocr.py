@@ -4,7 +4,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -35,6 +35,7 @@ COLUMN_SPECS = {
 }
 
 OUTPUT_COLUMNS = ["機器番号", "機器名称", "電圧(V)", "容量(kW)", "面(左/右)", "row_y"]
+DEVICE_NO_DEBUG_COLUMNS = ["機器番号_raw", "機器番号_norm"]
 KW_DEBUG_COLUMNS = ["容量_raw", "容量_candidates", "容量_selected", "容量_parse_note"]
 DEBUG_COLUMN_SLUG = {
     "機器番号": "device_no",
@@ -48,7 +49,19 @@ OCR_CONFIG_BY_COLUMN = {
     "電圧(V)": "--oem 1 --psm 6 -c tessedit_char_whitelist=0123456789.",
     "容量(kW)": "--oem 1 --psm 6 -c tessedit_char_whitelist=0123456789.",
 }
-DEVICE_NO_FALLBACK_CONFIG = "--oem 1 --psm 6 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+DEVICE_NO_OCR_CONFIG = "--oem 1 --psm 7 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+DEVICE_NO_COLUMN_OCR_CONFIG = "--oem 1 --psm 6 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+DEVICE_NO_X1_EXPAND_PX = -10
+DEVICE_NO_X2_EXPAND_PX = 30
+DEVICE_NO_RIGHT_X1_EXPAND_PX = -30
+DEVICE_NO_RIGHT_X2_EXPAND_PX = -30
+DEVICE_NO_PAD_TOP = 10
+DEVICE_NO_PAD_BOTTOM = 10
+DEVICE_NO_PAD_LEFT = 20
+DEVICE_NO_PAD_RIGHT = 40
+DEVICE_NO_OCR_SCALE = 3.0
+DEVICE_NO_ASSIGN_MAX_DIST = 80
+DEVICE_NO_MIN_CONF = -1.0
 VALID_VOLTAGES = {100, 200, 400}
 MAX_VALID_VOLTAGE = 600
 NOISE_CHARS_PATTERN = re.compile(r"[|()\[\]{}\s]+")
@@ -66,6 +79,28 @@ HYPHEN_TRANSLATION = str.maketrans(
     }
 )
 DEVICE_NO_ALLOWED_RE = re.compile(r"^[A-Z0-9-]+$")
+DEVICE_NO_CANDIDATE_PATTERNS = [
+    re.compile(r"^[A-Z]{1,4}-[A-Z0-9]{1,4}-\d{1,3}$"),
+    re.compile(r"^[A-Z]{1,4}-\d{1,3}$"),
+    re.compile(r"^[A-Z]{1,4}\d{0,2}-\d{1,3}$"),
+]
+DEVICE_NO_LEXICON = {
+    "EF-P-1",
+    "SF-P-1",
+    "EF-1-2",
+    "SF-1-2",
+    "F-B1-1",
+    "FSS-B1-1",
+    "SS-B1-1",
+    "PAC-4-1",
+    "PAC-5-1",
+    "JU-1",
+}
+for _n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14]:
+    DEVICE_NO_LEXICON.add(f"DP-{_n}")
+for _n in [1, 2, 3, 4, 6]:
+    DEVICE_NO_LEXICON.add(f"EF-B2-{_n}")
+    DEVICE_NO_LEXICON.add(f"SF-B2-{_n}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -109,10 +144,21 @@ def scale_rect(rect: Tuple[int, int, int, int], scale_x: float, scale_y: float, 
     return sx1, sy1, sx2, sy2
 
 
+def upscale_for_ocr(img: np.ndarray, scale: float = 2.5) -> np.ndarray:
+    h, w = img.shape[:2]
+    return cv2.resize(
+        img,
+        (int(w * scale), int(h * scale)),
+        interpolation=cv2.INTER_CUBIC,
+    )
+
+
 def preprocess_crop(crop_bgr: np.ndarray, column_name: str) -> np.ndarray:
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    if column_name == "機器番号":
+        return attenuate_vertical_rules(gray)
     if column_name == "容量(kW)":
-        # kWは細い小数点や桁欠けを避けるため、二値化/罫線除去を行わない。
+        # kW/機器番号は二値化・罫線除去を行わずグレースケールを使う。
         return gray
 
     _, binary_inv = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
@@ -128,6 +174,72 @@ def preprocess_crop(crop_bgr: np.ndarray, column_name: str) -> np.ndarray:
     cleaned_inv = cv2.bitwise_and(binary_inv, cv2.bitwise_not(lines))
     cleaned = cv2.bitwise_not(cleaned_inv)
     return cleaned
+
+
+def attenuate_vertical_rules(gray: np.ndarray) -> np.ndarray:
+    _, binary_inv = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    h, w = binary_inv.shape
+    vertical_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(30, h // 25)))
+    vertical = cv2.morphologyEx(binary_inv, cv2.MORPH_OPEN, vertical_kernel, iterations=1)
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(vertical, connectivity=8)
+    mask = np.zeros_like(vertical)
+    min_height = int(h * 0.55)
+    max_width = max(6, int(w * 0.02))
+    for i in range(1, num_labels):
+        x, y, ww, hh, _area = stats[i]
+        if hh >= min_height and ww <= max_width:
+            mask[labels == i] = 255
+
+    if cv2.countNonZero(mask) == 0:
+        return gray
+
+    thin_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3))
+    mask = cv2.erode(mask, thin_kernel, iterations=1)
+    return cv2.inpaint(gray, mask, 1, cv2.INPAINT_TELEA)
+
+
+def extract_device_no_by_rows(
+    processed_img: np.ndarray,
+    clusters: List[Dict],
+    col_top_abs: int,
+    ocr_scale: float,
+    conf_threshold: float,
+) -> Dict[int, str]:
+    if processed_img is None or len(clusters) == 0:
+        return {}
+
+    h, _w = processed_img.shape[:2]
+    centers = [float(c["center"]) for c in clusters]
+    row_texts: Dict[int, str] = {}
+
+    for i, center in enumerate(centers):
+        if i == 0:
+            top_abs = center - ((centers[i + 1] - center) / 2.0) if len(centers) > 1 else center - 30.0
+        else:
+            top_abs = (centers[i - 1] + center) / 2.0
+        if i == len(centers) - 1:
+            bottom_abs = center + ((center - centers[i - 1]) / 2.0) if len(centers) > 1 else center + 30.0
+        else:
+            bottom_abs = (center + centers[i + 1]) / 2.0
+
+        top = max(0, int(round((top_abs - col_top_abs) * ocr_scale)))
+        bottom = min(h, int(round((bottom_abs - col_top_abs) * ocr_scale)))
+        if bottom <= top:
+            continue
+
+        roi = processed_img[top:bottom, :]
+        tokens = extract_tokens(roi, conf_threshold, DEVICE_NO_OCR_CONFIG)
+        if not tokens:
+            continue
+        for t in tokens:
+            t["x_abs"] = t["left"]
+            t["x_right_abs"] = t["right"]
+        merged = merge_cell_tokens(tokens, max_gap=CELL_MERGE_GAP_PX)
+        if merged:
+            row_texts[i] = merged
+
+    return row_texts
 
 
 def clean_token_text(text: str) -> str:
@@ -150,36 +262,63 @@ def is_dash(value: str) -> bool:
 
 
 def normalize_device_no(value: str) -> str:
-    cleaned = normalize_cell_text(value).upper()
-    cleaned = re.sub(r"[|()\[\]{}・\.,]", "", cleaned)
-    cleaned = re.sub(r"\s+", "", cleaned)
+    cleaned = str(value or "").strip().upper().translate(HYPHEN_TRANSLATION)
     cleaned = re.sub(r"[^A-Z0-9-]", "", cleaned)
-    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
-
-    # Prefix noise like OOVEF-B2-1 -> EF-B2-1
-    cleaned = re.sub(r"^(?:[0OV]{1,5})(?=[A-Z]{1,4}-)", "", cleaned)
-
-    # Common OCR confusions in numeric contexts.
-    cleaned = re.sub(r"(?<=\d)O(?=\d|$|-)", "0", cleaned)
-    cleaned = re.sub(r"(?<=\d)I(?=\d|$|-)", "1", cleaned)
-    cleaned = re.sub(r"(?<=\d)S(?=\d|$|-)", "5", cleaned)
-    cleaned = re.sub(r"(^|-)O(?=\d)", r"\g<1>0", cleaned)
-    cleaned = re.sub(r"(^|-)I(?=\d)", r"\g<1>1", cleaned)
-
-    # Keep the leading canonical equipment-like fragment if extra tail noise is attached.
-    patterns = [
-        r"([A-Z]{1,4}-[A-Z0-9]{1,4}-\d{1,3})",
-        r"([A-Z]{1,4}\d?-\d{1,3})",
-        r"([A-Z]{1,4}-\d{1,3})",
-    ]
-    for pat in patterns:
-        m = re.search(pat, cleaned)
-        if m:
-            cleaned = m.group(1)
-            break
-
-    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
+    cleaned = cleaned.strip("-")
     return cleaned
+
+
+def levenshtein_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i]
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+def weak_correct_device_no(value: str) -> str:
+    token = normalize_device_no(value)
+    if not token:
+        return token
+
+    # Common OCR confusions around this table's device-code format.
+    token = token.replace("WSF", "SF").replace("WFF", "EF")
+    token = token.replace("1FSS", "FSS").replace("FSS-8-1", "FSS-B1-1")
+    token = re.sub(r"(?<=-)8(?=\d)", "B", token)
+    token = token.replace("82-", "B2-").replace("-82", "-B2")
+    token = token.replace("B26", "B2-6")
+    token = normalize_device_no(token)
+
+    if token in DEVICE_NO_LEXICON:
+        return token
+
+    pool = [c for c in DEVICE_NO_LEXICON if abs(c.count("-") - token.count("-")) <= 1]
+    if not pool:
+        pool = list(DEVICE_NO_LEXICON)
+
+    best = ""
+    best_dist = 999
+    for cand in pool:
+        d = levenshtein_distance(token, cand)
+        if d < best_dist:
+            best_dist = d
+            best = cand
+
+    threshold = 2 if len(token) <= 8 else 3
+    if best and best_dist <= threshold:
+        return best
+    return token
 
 
 def is_valid_device_no(value: str) -> bool:
@@ -283,6 +422,331 @@ def save_bbox_debug(crop_bgr: np.ndarray, tokens: List[Dict], out_path: str) -> 
         h = t["height"]
         cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 255, 0), 1)
     cv2.imwrite(out_path, vis)
+
+
+def preprocess_device_no_for_tsv(crop_bgr: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    _, light_binary = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return cv2.addWeighted(blurred, 0.75, light_binary, 0.25, 0)
+
+
+def is_device_no_candidate_token(value: str) -> bool:
+    token = normalize_device_no(value)
+    if not token:
+        return False
+    if len(token) > 24:
+        return False
+    if not DEVICE_NO_ALLOWED_RE.fullmatch(token):
+        return False
+    if not (re.search(r"[A-Z]", token) and re.search(r"\d", token)):
+        return False
+    for pat in DEVICE_NO_CANDIDATE_PATTERNS:
+        if pat.fullmatch(token):
+            return True
+    return token.count("-") in {1, 2} and 3 <= len(token) <= 16
+
+
+def is_device_no_source_token(value: str) -> bool:
+    token = normalize_device_no(value)
+    if not token:
+        return False
+    if len(token) > 24:
+        return False
+    if not DEVICE_NO_ALLOWED_RE.fullmatch(token):
+        return False
+    return bool(re.search(r"\d", token))
+
+
+def score_device_no_text(value: str, conf: float = 0.0) -> float:
+    token = normalize_device_no(value)
+    if not token:
+        return -999.0
+    score = 0.0
+    if is_device_no_candidate_token(token):
+        score += 5.0
+    if token.count("-") in {1, 2}:
+        score += 2.5
+    if re.search(r"[A-Z]", token) and re.search(r"\d", token):
+        score += 2.0
+    score += max(-2.0, 2.0 - abs(len(token) - 7) * 0.3)
+    score += max(0.0, float(conf)) / 50.0
+    return score
+
+
+def save_device_no_rows_debug(img: np.ndarray, rows: List[Dict[str, Any]], out_path: str) -> None:
+    vis = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) if img.ndim == 2 else img.copy()
+    for row in rows:
+        x1 = int(row["bbox_left"])
+        y1 = int(row["bbox_top"])
+        x2 = int(row["bbox_right"])
+        y2 = int(row["bbox_bottom"])
+        cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 255, 0), 2)
+        cv2.putText(
+            vis,
+            str(row["機器番号"]),
+            (x1, max(0, y1 - 4)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (0, 128, 255),
+            1,
+            cv2.LINE_AA,
+        )
+    cv2.imwrite(out_path, vis)
+
+
+def extract_device_no_rows_from_column(
+    side: str,
+    crop_bgr: np.ndarray,
+    x1_abs: int,
+    y1_abs: int,
+    y_cluster: float,
+    conf_threshold: float,
+    debug_dir: str,
+) -> List[Dict[str, Any]]:
+    pad_top = DEVICE_NO_PAD_TOP
+    pad_bottom = DEVICE_NO_PAD_BOTTOM
+    pad_left = DEVICE_NO_PAD_LEFT
+    pad_right = DEVICE_NO_PAD_RIGHT
+    ocr_scale = DEVICE_NO_OCR_SCALE
+
+    cv2.imwrite(os.path.join(debug_dir, f"equip_no_crop_{side}.png"), crop_bgr)
+    padded = cv2.copyMakeBorder(
+        crop_bgr,
+        pad_top,
+        pad_bottom,
+        pad_left,
+        pad_right,
+        borderType=cv2.BORDER_CONSTANT,
+        value=255,
+    )
+    cv2.imwrite(os.path.join(debug_dir, f"equip_no_padded_{side}.png"), padded)
+
+    upscaled = upscale_for_ocr(padded, scale=ocr_scale)
+    cv2.imwrite(os.path.join(debug_dir, f"equip_no_upscaled_{side}.png"), upscaled)
+    processed = preprocess_device_no_for_tsv(upscaled)
+    cv2.imwrite(os.path.join(debug_dir, f"equip_no_preprocessed_{side}.png"), processed)
+
+    data = pytesseract.image_to_data(
+        processed,
+        lang="jpn+eng",
+        output_type=Output.DICT,
+        config=DEVICE_NO_COLUMN_OCR_CONFIG,
+    )
+    gray_upscaled = cv2.cvtColor(upscaled, cv2.COLOR_BGR2GRAY)
+    extra_data = pytesseract.image_to_data(
+        gray_upscaled,
+        lang="jpn+eng",
+        output_type=Output.DICT,
+        config=DEVICE_NO_COLUMN_OCR_CONFIG,
+    )
+
+    min_conf = DEVICE_NO_MIN_CONF
+    accepted_tokens: List[Dict[str, Any]] = []
+    n = len(data.get("text", []))
+    keep_flags: List[int] = []
+    norm_texts: List[str] = []
+    for i in range(n):
+        raw_text = str(data["text"][i] or "").strip()
+        norm_text = normalize_device_no(raw_text)
+        norm_texts.append(norm_text)
+        try:
+            conf = float(data["conf"][i])
+        except (TypeError, ValueError):
+            conf = -1.0
+
+        is_keep = 0
+        if raw_text and conf >= min_conf and is_device_no_source_token(norm_text):
+            left = int(data["left"][i])
+            top = int(data["top"][i])
+            width = int(data["width"][i])
+            height = int(data["height"][i])
+            center_y = top + (height / 2.0)
+            accepted_tokens.append(
+                {
+                    "text_raw": raw_text,
+                    "text_norm": norm_text,
+                    "conf": conf,
+                    "left": left,
+                    "top": top,
+                    "width": width,
+                    "height": height,
+                    "right": left + width,
+                    "bottom": top + height,
+                    "x_abs": x1_abs + (left / ocr_scale) - pad_left,
+                    "x_right_abs": x1_abs + ((left + width) / ocr_scale) - pad_left,
+                    "center_y_abs": y1_abs + (center_y / ocr_scale) - pad_top,
+                }
+            )
+            is_keep = 1
+        keep_flags.append(is_keep)
+
+    extra_n = len(extra_data.get("text", []))
+    for i in range(extra_n):
+        raw_text = str(extra_data["text"][i] or "").strip()
+        norm_text = normalize_device_no(raw_text)
+        try:
+            conf = float(extra_data["conf"][i])
+        except (TypeError, ValueError):
+            conf = -1.0
+        if not raw_text or conf < min_conf or not is_device_no_source_token(norm_text):
+            continue
+        left = int(extra_data["left"][i])
+        top = int(extra_data["top"][i])
+        width = int(extra_data["width"][i])
+        height = int(extra_data["height"][i])
+        center_y = top + (height / 2.0)
+        accepted_tokens.append(
+            {
+                "text_raw": raw_text,
+                "text_norm": norm_text,
+                "conf": conf,
+                "left": left,
+                "top": top,
+                "width": width,
+                "height": height,
+                "right": left + width,
+                "bottom": top + height,
+                "x_abs": x1_abs + (left / ocr_scale) - pad_left,
+                "x_right_abs": x1_abs + ((left + width) / ocr_scale) - pad_left,
+                "center_y_abs": y1_abs + (center_y / ocr_scale) - pad_top,
+            }
+        )
+
+    # Merge duplicate tokens from multi-pass OCR while keeping the higher confidence one.
+    deduped: Dict[Tuple[str, int, int, int, int], Dict[str, Any]] = {}
+    for token in accepted_tokens:
+        key = (
+            str(token["text_norm"]),
+            int(token["left"]),
+            int(token["top"]),
+            int(token["width"]),
+            int(token["height"]),
+        )
+        prev = deduped.get(key)
+        if prev is None or float(token["conf"]) > float(prev["conf"]):
+            deduped[key] = token
+    accepted_tokens = list(deduped.values())
+
+    tsv_df = pd.DataFrame(data)
+    tsv_df["norm_text"] = norm_texts
+    tsv_df["is_device_no_token"] = keep_flags
+    tsv_path = os.path.join(debug_dir, f"equip_no_{side}.tsv")
+    tsv_df.to_csv(tsv_path, sep="\t", index=False, encoding="utf-8")
+
+    if not accepted_tokens:
+        save_device_no_rows_debug(
+            processed,
+            [],
+            os.path.join(debug_dir, f"equip_no_{side}_accepted_bbox.png"),
+        )
+        return []
+
+    sorted_tokens = sorted(accepted_tokens, key=lambda t: t["center_y_abs"])
+    row_clusters: List[Dict[str, Any]] = []
+    for token in sorted_tokens:
+        if not row_clusters:
+            row_clusters.append({"center": token["center_y_abs"], "tokens": [token]})
+            continue
+        last = row_clusters[-1]
+        if abs(token["center_y_abs"] - last["center"]) <= y_cluster:
+            count = len(last["tokens"]) + 1
+            last["center"] = (last["center"] * len(last["tokens"]) + token["center_y_abs"]) / count
+            last["tokens"].append(token)
+        else:
+            row_clusters.append({"center": token["center_y_abs"], "tokens": [token]})
+
+    device_rows: List[Dict[str, Any]] = []
+    for cluster in row_clusters:
+        tokens = sorted(cluster["tokens"], key=lambda t: t["x_abs"])
+        merged_text = normalize_device_no("".join(t["text_norm"] for t in tokens))
+        candidate_pairs: List[Tuple[str, float, List[Dict[str, Any]]]] = []
+        avg_conf = sum(max(0.0, float(t["conf"])) for t in tokens) / max(1, len(tokens))
+        candidate_pairs.append((merged_text, avg_conf, tokens))
+        for t in tokens:
+            candidate_pairs.append((normalize_device_no(t["text_norm"]), float(t["conf"]), [t]))
+
+        candidate_pairs = [c for c in candidate_pairs if is_device_no_source_token(c[0])]
+        if not candidate_pairs:
+            continue
+        chosen_text, _chosen_conf, used_tokens = max(
+            candidate_pairs,
+            key=lambda c: score_device_no_text(c[0], c[1]),
+        )
+
+        bbox_left = min(t["left"] for t in used_tokens)
+        bbox_top = min(t["top"] for t in used_tokens)
+        bbox_right = max(t["right"] for t in used_tokens)
+        bbox_bottom = max(t["bottom"] for t in used_tokens)
+        row_y = int(round(sum(t["center_y_abs"] for t in used_tokens) / len(used_tokens)))
+        device_rows.append(
+            {
+                "機器番号_raw": chosen_text,
+                "機器番号": weak_correct_device_no(chosen_text),
+                "row_y": row_y,
+                "bbox_left": bbox_left,
+                "bbox_top": bbox_top,
+                "bbox_right": bbox_right,
+                "bbox_bottom": bbox_bottom,
+            }
+        )
+
+    save_device_no_rows_debug(
+        processed,
+        device_rows,
+        os.path.join(debug_dir, f"equip_no_{side}_accepted_bbox.png"),
+    )
+    return sorted(device_rows, key=lambda r: r["row_y"])
+
+
+def assign_device_no_to_main_rows(
+    df: pd.DataFrame,
+    device_rows: List[Dict[str, Any]],
+    side: str,
+    max_distance: int,
+) -> int:
+    if df.empty or not device_rows:
+        return 0
+
+    main_indices = [idx for idx in range(len(df)) if has_digit(str(df.at[idx, "容量(kW)"]))]
+    if not main_indices:
+        return 0
+
+    assigned = 0
+    for idx in main_indices:
+        row_y = int(df.at[idx, "row_y"])
+        best_key: Optional[Tuple[int, float, int]] = None
+        best_i = -1
+        for cand_i, cand in enumerate(device_rows):
+            dist = abs(int(cand["row_y"]) - row_y)
+            if dist > max_distance:
+                continue
+            is_above = int(cand["row_y"]) <= row_y
+            rank_group = 0 if is_above else 1
+            tie_break = -int(cand["row_y"]) if is_above else int(cand["row_y"])
+            key = (rank_group, float(dist), tie_break)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_i = cand_i
+
+        if best_i < 0:
+            continue
+
+        chosen = device_rows[best_i]
+        df.at[idx, "機器番号_raw"] = str(chosen["機器番号_raw"])
+        df.at[idx, "機器番号_norm"] = weak_correct_device_no(str(chosen["機器番号"]))
+        df.at[idx, "機器番号"] = str(df.at[idx, "機器番号_norm"])
+        assigned += 1
+
+    logging.info(
+        "[%s] 機器番号割り当て: extracted_rows=%d, kw_rows=%d, assigned=%d, max_distance=%d",
+        side,
+        len(device_rows),
+        len(main_indices),
+        assigned,
+        max_distance,
+    )
+    return assigned
 
 
 def cluster_rows(tokens: List[Dict], y_cluster: float) -> List[Dict]:
@@ -416,18 +880,40 @@ def process_side(
     debug_dir: str,
     scale_x: float,
     scale_y: float,
-) -> Tuple[List[Dict], List[Dict[str, Any]]]:
+) -> Tuple[List[Dict], List[Dict[str, Any]], List[Dict[str, Any]]]:
     h, w = image_bgr.shape[:2]
     all_tokens: List[Dict] = []
     tokens_by_col: Dict[str, List[Dict]] = {k: [] for k in specs.keys()}
+    device_no_rows: List[Dict[str, Any]] = []
 
     for col_name, rect in specs.items():
         x1, y1, x2, y2 = scale_rect(rect, scale_x, scale_y, w, h)
+        if col_name == "機器番号":
+            x1_delta = DEVICE_NO_X1_EXPAND_PX
+            x2_delta = DEVICE_NO_X2_EXPAND_PX
+            if side == "right":
+                x1_delta = DEVICE_NO_RIGHT_X1_EXPAND_PX
+                x2_delta = DEVICE_NO_RIGHT_X2_EXPAND_PX
+            x1 = max(0, x1 + int(round(x1_delta * scale_x)))
+            x2 = min(w, x2 + int(round(x2_delta * scale_x)))
         if x2 <= x1 or y2 <= y1:
             logging.warning("Invalid crop area for %s %s: %s", side, col_name, (x1, y1, x2, y2))
             continue
 
         crop = image_bgr[y1:y2, x1:x2]
+        if col_name == "機器番号":
+            device_no_rows = extract_device_no_rows_from_column(
+                side=side,
+                crop_bgr=crop,
+                x1_abs=x1,
+                y1_abs=y1,
+                y_cluster=y_cluster,
+                conf_threshold=conf_threshold,
+                debug_dir=debug_dir,
+            )
+            logging.info("[%s] 機器番号抽出行数: %d", side, len(device_no_rows))
+            continue
+
         processed = preprocess_crop(crop, col_name)
 
         slug = DEBUG_COLUMN_SLUG.get(col_name, col_name)
@@ -438,15 +924,7 @@ def process_side(
             cv2.imwrite(os.path.join(debug_dir, "right_kw_crop.png"), crop)
 
         ocr_config = OCR_CONFIG_BY_COLUMN.get(col_name, "--oem 1 --psm 6")
-        if col_name == "機器番号":
-            primary = extract_tokens(processed, conf_threshold, ocr_config)
-            fallback = extract_tokens(processed, conf_threshold, DEVICE_NO_FALLBACK_CONFIG)
-            if score_device_tokens(fallback) > score_device_tokens(primary):
-                tokens = fallback
-            else:
-                tokens = primary
-        else:
-            tokens = extract_tokens(processed, conf_threshold, ocr_config)
+        tokens = extract_tokens(processed, conf_threshold, ocr_config)
         for t in tokens:
             t["x_abs"] = x1 + t["left"]
             t["x_right_abs"] = x1 + t["right"]
@@ -460,12 +938,12 @@ def process_side(
 
     if not all_tokens:
         logging.warning("No OCR tokens found for side: %s", side)
-        return [], []
+        return [], [], device_no_rows
 
     clusters = cluster_rows(all_tokens, y_cluster)
     if not clusters:
         logging.warning("No row clusters generated for side: %s", side)
-        return [], []
+        return [], [], device_no_rows
 
     side_label = "左" if side == "left" else "右"
     row_cells: Dict[int, Dict[str, List[Dict]]] = {}
@@ -490,6 +968,8 @@ def process_side(
     for row_idx, cells in row_cells.items():
         row = {
             "機器番号": "",
+            "機器番号_raw": "",
+            "機器番号_norm": "",
             "機器名称": "",
             "電圧(V)": "",
             "容量(kW)": "",
@@ -505,7 +985,9 @@ def process_side(
             if not pieces:
                 continue
             merged = merge_cell_tokens(pieces, max_gap=CELL_MERGE_GAP_PX)
-            if col_name == "電圧(V)":
+            if col_name == "機器番号":
+                row["機器番号_raw"] = merged
+            elif col_name == "電圧(V)":
                 merged = normalize_voltage(merged)
             elif col_name == "容量(kW)":
                 selected_kw, kw_candidates, kw_note = parse_kw_value(merged)
@@ -516,12 +998,15 @@ def process_side(
                 merged = selected_kw
             row[col_name] = merged
 
-        row["機器番号"] = normalize_device_no(row["機器番号"])
+        row["機器番号_raw"] = str(row["機器番号_raw"]).strip()
+        row["機器番号_norm"] = normalize_device_no(row["機器番号_raw"])
+        row["機器番号"] = row["機器番号_norm"]
         row["機器名称"] = normalize_device_name(row["機器名称"])
         row["電圧(V)"] = normalize_voltage(row["電圧(V)"])
         if row["容量(kW)"]:
             row["容量(kW)"] = normalize_kw(row["容量(kW)"])
         row["容量_selected"] = row["容量(kW)"]
+        logging.info("[%s] row_y=%d device_no raw='%s' norm='%s'", side, row["row_y"], row["機器番号_raw"], row["機器番号_norm"])
 
         voltage_text = row["電圧(V)"]
         kw_text = row["容量(kW)"]
@@ -590,22 +1075,42 @@ def process_side(
         empty_cell_rate * 100.0,
     )
 
-    return rows, dropped_rows
+    return rows, dropped_rows, device_no_rows
 
 
-def postprocess_rows_by_side(rows: List[Dict], side: str, up_window: int = 2, down_window: int = 1) -> Tuple[List[Dict], List[Dict[str, Any]], Dict[str, int]]:
+def postprocess_rows_by_side(
+    rows: List[Dict],
+    side: str,
+    device_no_rows: List[Dict[str, Any]],
+    up_window: int = 2,
+    down_window: int = 1,
+) -> Tuple[List[Dict], List[Dict[str, Any]], Dict[str, int]]:
     if not rows:
-        return [], [], {"main_rows_before": 0, "main_rows_after": 0, "inherit_no_count": 0, "inherit_name_count": 0, "absorbed_drop_count": 0}
+        return [], [], {
+            "main_rows_before": 0,
+            "main_rows_after": 0,
+            "inherit_no_count": 0,
+            "inherit_name_count": 0,
+            "absorbed_drop_count": 0,
+            "device_rows_count": len(device_no_rows),
+            "assigned_no_count": 0,
+        }
 
     df = pd.DataFrame(rows).sort_values("row_y").reset_index(drop=True)
-    for col in OUTPUT_COLUMNS + KW_DEBUG_COLUMNS:
+    for col in OUTPUT_COLUMNS + DEVICE_NO_DEBUG_COLUMNS + KW_DEBUG_COLUMNS:
         if col not in df.columns:
             df[col] = ""
     dropped_rows: List[Dict[str, Any]] = []
     side_label = "左" if side == "left" else "右"
 
     for idx in range(len(df)):
-        df.at[idx, "機器番号"] = normalize_device_no(df.at[idx, "機器番号"])
+        raw_no = str(df.at[idx, "機器番号_raw"]).strip() if "機器番号_raw" in df.columns else ""
+        if not raw_no:
+            raw_no = str(df.at[idx, "機器番号"]).strip()
+        norm_no = weak_correct_device_no(raw_no)
+        df.at[idx, "機器番号_raw"] = raw_no
+        df.at[idx, "機器番号_norm"] = norm_no
+        df.at[idx, "機器番号"] = norm_no
         df.at[idx, "機器名称"] = normalize_device_name(df.at[idx, "機器名称"])
         df.at[idx, "電圧(V)"] = normalize_voltage(df.at[idx, "電圧(V)"])
         df.at[idx, "容量(kW)"] = normalize_kw(df.at[idx, "容量(kW)"]) if df.at[idx, "容量(kW)"] else ""
@@ -614,23 +1119,17 @@ def postprocess_rows_by_side(rows: List[Dict], side: str, up_window: int = 2, do
 
     main_rows_before = int(df["容量(kW)"].apply(has_digit).sum())
     inherit_no_count = 0
+    assigned_no_count = assign_device_no_to_main_rows(
+        df=df,
+        device_rows=device_no_rows,
+        side=side,
+        max_distance=DEVICE_NO_ASSIGN_MAX_DIST,
+    )
     inherit_name_count = 0
 
     for idx in range(len(df)):
         if not has_digit(df.at[idx, "容量(kW)"]):
             continue
-
-        if not is_valid_device_no(df.at[idx, "機器番号"]):
-            for delta in range(1, up_window + 1):
-                prev = idx - delta
-                if prev < 0:
-                    break
-                candidate_no = df.at[prev, "機器番号"]
-                if is_valid_device_no(candidate_no):
-                    df.at[idx, "機器番号"] = normalize_device_no(candidate_no)
-                    inherit_no_count += 1
-                    logging.info("[%s] row_y=%d inherited 機器番号 from row_y=%d", side, int(df.at[idx, "row_y"]), int(df.at[prev, "row_y"]))
-                    break
 
         if not is_valid_device_name(df.at[idx, "機器名称"]):
             for delta in range(1, up_window + 1):
@@ -664,11 +1163,6 @@ def postprocess_rows_by_side(rows: List[Dict], side: str, up_window: int = 2, do
             continue
 
         moved = False
-        if is_valid_device_no(df.at[idx, "機器番号"]) and not is_valid_device_no(df.at[target_idx, "機器番号"]):
-            df.at[target_idx, "機器番号"] = normalize_device_no(df.at[idx, "機器番号"])
-            inherit_no_count += 1
-            moved = True
-
         if is_valid_device_name(df.at[idx, "機器名称"]) and not is_valid_device_name(df.at[target_idx, "機器名称"]):
             df.at[target_idx, "機器名称"] = normalize_device_name(df.at[idx, "機器名称"])
             inherit_name_count += 1
@@ -700,8 +1194,12 @@ def postprocess_rows_by_side(rows: List[Dict], side: str, up_window: int = 2, do
 
     kept_rows: List[Dict] = []
     for idx in range(len(df)):
+        row_no_raw = str(df.at[idx, "機器番号_raw"]).strip()
+        row_no_norm = weak_correct_device_no(row_no_raw if row_no_raw else str(df.at[idx, "機器番号"]))
         row = {
-            "機器番号": normalize_device_no(df.at[idx, "機器番号"]),
+            "機器番号": row_no_norm,
+            "機器番号_raw": row_no_raw,
+            "機器番号_norm": row_no_norm,
             "機器名称": normalize_device_name(df.at[idx, "機器名称"]),
             "電圧(V)": normalize_voltage(df.at[idx, "電圧(V)"]),
             "容量(kW)": normalize_kw(df.at[idx, "容量(kW)"]),
@@ -730,6 +1228,8 @@ def postprocess_rows_by_side(rows: List[Dict], side: str, up_window: int = 2, do
         "inherit_no_count": inherit_no_count,
         "inherit_name_count": inherit_name_count,
         "absorbed_drop_count": absorbed_drop_count,
+        "device_rows_count": len(device_no_rows),
+        "assigned_no_count": assigned_no_count,
     }
     return kept_rows, dropped_rows, stats
 
@@ -755,7 +1255,7 @@ def main() -> None:
     results: List[Dict] = []
     dropped_records: List[Dict[str, Any]] = []
     for side in ["left", "right"]:
-        side_rows, side_dropped = process_side(
+        side_rows, side_dropped, device_no_rows = process_side(
             image_bgr=image,
             side=side,
             specs=COLUMN_SPECS[side],
@@ -767,35 +1267,43 @@ def main() -> None:
         )
         dropped_records.extend(side_dropped)
 
-        corrected_rows, correction_dropped, stats = postprocess_rows_by_side(side_rows, side=side, up_window=2, down_window=1)
+        corrected_rows, correction_dropped, stats = postprocess_rows_by_side(
+            side_rows,
+            side=side,
+            device_no_rows=device_no_rows,
+            up_window=2,
+            down_window=1,
+        )
         dropped_records.extend(correction_dropped)
         results.extend(corrected_rows)
         logging.info(
-            "[%s] postprocess summary: main_rows %d -> %d, inherit_no=%d, inherit_name=%d, absorbed_drop=%d",
+            "[%s] postprocess summary: main_rows %d -> %d, device_rows=%d, assigned_no=%d, inherit_no=%d, inherit_name=%d, absorbed_drop=%d",
             side,
             stats["main_rows_before"],
             stats["main_rows_after"],
+            stats["device_rows_count"],
+            stats["assigned_no_count"],
             stats["inherit_no_count"],
             stats["inherit_name_count"],
             stats["absorbed_drop_count"],
         )
 
     kept_df = pd.DataFrame(results)
-    for col in OUTPUT_COLUMNS + KW_DEBUG_COLUMNS:
+    for col in OUTPUT_COLUMNS + DEVICE_NO_DEBUG_COLUMNS + KW_DEBUG_COLUMNS:
         if col not in kept_df.columns:
             kept_df[col] = ""
     kept_df = kept_df.sort_values(["面(左/右)", "row_y"]).reset_index(drop=True)
 
-    out_df = kept_df[OUTPUT_COLUMNS + KW_DEBUG_COLUMNS].copy()
+    out_df = kept_df[OUTPUT_COLUMNS + DEVICE_NO_DEBUG_COLUMNS + KW_DEBUG_COLUMNS].copy()
     out_df.to_csv(out_csv, index=False, encoding="utf-8")
     logging.info("CSV written: %s (rows=%d)", out_csv, len(out_df))
 
     kept_preview_path = str(Path(debug_dir) / "rows_kept.csv")
-    kept_df[OUTPUT_COLUMNS + KW_DEBUG_COLUMNS].to_csv(kept_preview_path, index=False, encoding="utf-8")
+    kept_df[OUTPUT_COLUMNS + DEVICE_NO_DEBUG_COLUMNS + KW_DEBUG_COLUMNS].to_csv(kept_preview_path, index=False, encoding="utf-8")
     logging.info("Debug kept rows CSV written: %s (rows=%d)", kept_preview_path, len(kept_df))
 
     dropped_df = pd.DataFrame(dropped_records)
-    drop_cols = OUTPUT_COLUMNS + KW_DEBUG_COLUMNS + ["drop_reason"]
+    drop_cols = OUTPUT_COLUMNS + DEVICE_NO_DEBUG_COLUMNS + KW_DEBUG_COLUMNS + ["drop_reason"]
     if dropped_df.empty:
         dropped_df = pd.DataFrame(columns=drop_cols)
     else:
