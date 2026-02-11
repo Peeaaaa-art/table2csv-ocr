@@ -1,0 +1,13 @@
+.DS_Store
+__pycache__/
+*.pyc
+
+# Generated OCR outputs
+data/debug/
+data/output.csv
+data/output.xlsx
+data/validation_report.csv
+
+# Local reference files
+data/*電力制御盤４列のみ.csv
+*電力制御盤４列のみ.csv
